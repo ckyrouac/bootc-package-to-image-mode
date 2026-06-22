@@ -9,3 +9,5 @@ See [FROM-EXISTING-ROOT.md](FROM-EXISTING-ROOT.md) for details on converting a l
 See [INSPECTAH.md](INSPECTAH.md) for details on creating a Containerfile from a running system which can later be installed.
 
 See [HYBRID.md](HYBRID.md) for a combined approach: use inspectah to build a clean, fleet-ready base image, then install it with `bootc install to-existing-root` while preserving mutable state from the original system.
+
+See [BOOTLOADER.md](BOOTLOADER.md) for how to preserve the package-mode system as a third boot entry alongside the two normal bootc entries, enabling rollback to the original OS without modifying bootupd or ostree.
