@@ -1,0 +1,603 @@
+#!/usr/bin/env bash
+# Manual interactive test: inspectah scan on a package-mode Fedora VM
+#
+# Provisions a Fedora 41 cloud VM, installs inspectah (built from source or
+# from the mrussell/inspectah COPR), runs `inspectah scan`, and copies the
+# resulting tarball back to the host for inspection.
+#
+# The VM is a deliberately "interesting" package-mode system:
+#   - PostgreSQL installed and running as a systemd service
+#   - A custom /etc/motd and a drop-in sysctl override
+#   - A cron job
+#   - A non-system user (deployer, uid 1001)
+#
+# This gives inspectah something meaningful to find in every category.
+#
+# Each command is printed before it runs. Press Enter to continue or Ctrl-C
+# to stop. Use --yes to run without pausing (CI / automated mode).
+#
+# Usage: tests/inspectah-scan/manual-test [OPTIONS]
+#   --no-cleanup          Leave the VM running after the test
+#   --inspectah PATH      Path to inspectah binary (default: build from source)
+#   --yes                 Run all steps without interactive confirmation
+#   --output-dir DIR      Where to copy the scan tarball (default: /tmp/inspectah-scan-out)
+#   --base-image IMAGE    Base image to pass to inspectah scan (default: auto-detect)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+INSPECTAH_SRC="${HOME}/inspectah"
+
+WORK_DIR="/tmp/inspectah-manual-test"
+VM_NAME="inspectah-manual-test"
+VM_DISK="${WORK_DIR}/disk.qcow2"
+SSH_KEY="${WORK_DIR}/id_ed25519"
+SSH_PORT=22251
+CLOUD_INIT_ISO="${WORK_DIR}/cloud-init.iso"
+CONTAINERDISK="quay.io/containerdisks/fedora:41"
+
+OUTPUT_DIR="/tmp/inspectah-scan-out"
+BASE_IMAGE_ARG=""
+NO_CLEANUP=false
+YES=false
+INSPECTAH_BIN=""   # empty = build from source
+
+# virtqemud / libvirt session state (reuse same shim as the bootc tests)
+SHIM_SO=/tmp/bootc-manual-test-shim.so
+LIBVIRT_RUN=/tmp/bootc-manual-test-virtqemud
+VIRSH_URI="qemu+unix:///session?socket=${LIBVIRT_RUN}/libvirt/virtqemud-sock"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-cleanup)   NO_CLEANUP=true ;;
+        --yes)          YES=true ;;
+        --inspectah)    shift; INSPECTAH_BIN="$1" ;;
+        --output-dir)   shift; OUTPUT_DIR="$1" ;;
+        --base-image)   shift; BASE_IMAGE_ARG="$1" ;;
+    esac
+    shift
+done
+
+SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          -o ConnectTimeout=5 -o LogLevel=ERROR -o BatchMode=yes"
+
+virsh_cmd() { virsh --connect "${VIRSH_URI}" "$@"; }
+
+# Print command, optionally wait for Enter, then run it.
+step() {
+    echo ""
+    echo "  \$ $*"
+    if [[ "${YES}" != true ]]; then
+        read -rp "  [Enter to run] "
+    fi
+    "$@"
+}
+
+# Run a command on the VM over SSH.
+vm() {
+    ssh ${SSH_OPTS} -i "${SSH_KEY}" -p "${SSH_PORT}" fedora@127.0.0.1 "$@"
+}
+
+vm_scp_to() {
+    scp ${SSH_OPTS} -i "${SSH_KEY}" -P "${SSH_PORT}" "$1" "fedora@127.0.0.1:$2"
+}
+
+vm_scp_from() {
+    scp ${SSH_OPTS} -i "${SSH_KEY}" -P "${SSH_PORT}" "fedora@127.0.0.1:$1" "$2"
+}
+
+wait_ssh() {
+    echo "  Waiting for SSH on port ${SSH_PORT}…"
+    for _ in $(seq 1 60); do
+        sleep 5
+        vm true 2>/dev/null && return 0
+    done
+    echo "ERROR: SSH did not become available after 5 minutes" >&2
+    exit 1
+}
+
+# ── LD_PRELOAD shim (sandbox seccomp workarounds) ────────────────────────────
+#
+# Reuse the shim from the bootc manual-test if already built.
+# The shim works around two seccomp restrictions in this sandbox:
+#   1. AF_NETLINK / NETLINK_KOBJECT_UEVENT (proto 15) → replace proto with 0
+#   2. setrlimit / prlimit EPERM → silently succeed
+
+build_shim() {
+    [[ -f "${SHIM_SO}" ]] && return 0
+    local src
+    src="$(mktemp /tmp/inspectah-shim-XXXXXX.c)"
+    cat > "${src}" << 'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/resource.h>
+#include <dlfcn.h>
+#include <linux/netlink.h>
+
+typedef int (*orig_socket_t)(int,int,int);
+typedef int (*orig_setrlimit_t)(__rlimit_resource_t, const struct rlimit *);
+typedef int (*orig_setrlimit64_t)(__rlimit_resource_t, const struct rlimit64 *);
+typedef int (*orig_prlimit_t)(__pid_t, enum __rlimit_resource,
+                               const struct rlimit *, struct rlimit *);
+
+int socket(int domain, int type, int protocol) {
+    orig_socket_t f = dlsym(RTLD_NEXT, "socket");
+    if (domain == AF_NETLINK && protocol == 15) protocol = 0;
+    return f(domain, type, protocol);
+}
+int setrlimit(__rlimit_resource_t r, const struct rlimit *l) {
+    orig_setrlimit_t f = dlsym(RTLD_NEXT, "setrlimit");
+    int rc = f(r, l); if (rc && errno == EPERM) return 0; return rc;
+}
+int setrlimit64(__rlimit_resource_t r, const struct rlimit64 *l) {
+    orig_setrlimit64_t f = dlsym(RTLD_NEXT, "setrlimit64");
+    int rc = f(r, l); if (rc && errno == EPERM) return 0; return rc;
+}
+int prlimit(__pid_t p, enum __rlimit_resource r,
+            const struct rlimit *n, struct rlimit *o) {
+    orig_prlimit_t f = dlsym(RTLD_NEXT, "prlimit");
+    int rc = f(p, r, n, o); if (rc && errno == EPERM) return 0; return rc;
+}
+EOF
+    gcc -shared -fPIC -o "${SHIM_SO}" "${src}" -ldl
+    rm -f "${src}"
+    echo "  Built libvirt shim: ${SHIM_SO}"
+}
+
+start_virtqemud() {
+    if [[ -S "${LIBVIRT_RUN}/libvirt/virtqemud-sock" ]]; then
+        virsh_cmd list --all &>/dev/null && { echo "  virtqemud already running"; return 0; }
+    fi
+    mkdir -p "${LIBVIRT_RUN}/libvirt"
+    mkdir -p "${HOME}/.config/libvirt"
+    cat > "${HOME}/.config/libvirt/qemu.conf" << 'QEMUCFG'
+seccomp_sandbox = 0
+QEMUCFG
+    export XDG_RUNTIME_DIR="${LIBVIRT_RUN}"
+    LD_PRELOAD="${SHIM_SO}" virtqemud -d
+    for i in $(seq 1 15); do
+        sleep 1
+        virsh_cmd list --all &>/dev/null && { echo "  virtqemud started"; return 0; }
+    done
+    echo "ERROR: virtqemud failed to start" >&2
+    exit 1
+}
+
+cleanup() {
+    if [[ "${NO_CLEANUP}" == true ]]; then
+        echo ""
+        echo "VM left running (--no-cleanup). To connect:"
+        echo "  ssh -i ${SSH_KEY} -p ${SSH_PORT} fedora@127.0.0.1"
+        echo "To clean up manually:"
+        echo "  virsh --connect '${VIRSH_URI}' destroy ${VM_NAME}"
+        echo "  virsh --connect '${VIRSH_URI}' undefine ${VM_NAME} --remove-all-storage"
+        return
+    fi
+    echo "Cleaning up…"
+    virsh_cmd destroy  "${VM_NAME}" 2>/dev/null || true
+    virsh_cmd undefine "${VM_NAME}" --remove-all-storage 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# ── Banner ────────────────────────────────────────────────────────────────────
+
+echo ""
+echo "inspectah scan — manual test"
+echo "============================="
+echo ""
+if [[ "${YES}" == true ]]; then
+    echo "Running in non-interactive mode (--yes)."
+else
+    echo "Each command is shown before it runs. Press Enter to execute, Ctrl-C to stop."
+fi
+echo ""
+echo "Work dir:    ${WORK_DIR}"
+echo "VM name:     ${VM_NAME}"
+echo "SSH port:    ${SSH_PORT} (host) → 22 (VM)"
+echo "Output dir:  ${OUTPUT_DIR}"
+echo ""
+
+mkdir -p "${WORK_DIR}" "${OUTPUT_DIR}"
+
+# ── Build inspectah binary (if not provided) ──────────────────────────────────
+#
+# inspectah is pure Rust with no C library dependencies beyond libc, so a
+# plain `cargo build --release` on the host works. We then copy the binary
+# into the VM the same way the bootc tests copy the bootc binary.
+
+if [[ -n "${INSPECTAH_BIN}" ]]; then
+    [[ -x "${INSPECTAH_BIN}" ]] || { echo "ERROR: ${INSPECTAH_BIN} is not executable"; exit 1; }
+    echo "Using provided inspectah binary: ${INSPECTAH_BIN}"
+else
+    INSPECTAH_BIN="${INSPECTAH_SRC}/target/release/inspectah-cli"
+    if [[ -x "${INSPECTAH_BIN}" ]]; then
+        echo "Reusing existing inspectah binary: ${INSPECTAH_BIN} ($(du -sh "${INSPECTAH_BIN}" | cut -f1))"
+    else
+        echo "  Building inspectah from source (${INSPECTAH_SRC})…"
+        if [[ "${YES}" != true ]]; then
+            read -rp "  [Enter to build, or Ctrl-C to abort] "
+        fi
+        cargo build --release --manifest-path "${INSPECTAH_SRC}/Cargo.toml" -p inspectah-cli
+        [[ -x "${INSPECTAH_BIN}" ]] || { echo "ERROR: build failed; ${INSPECTAH_BIN} not found"; exit 1; }
+        echo "  Built: ${INSPECTAH_BIN} ($(du -sh "${INSPECTAH_BIN}" | cut -f1))"
+    fi
+fi
+
+# ── Start virtqemud ───────────────────────────────────────────────────────────
+
+build_shim
+start_virtqemud
+
+# ── SSH key ───────────────────────────────────────────────────────────────────
+
+if [[ ! -f "${SSH_KEY}" ]]; then
+    step ssh-keygen -t ed25519 -f "${SSH_KEY}" -N "" -q
+fi
+SSH_PUB="$(cat "${SSH_KEY}.pub")"
+
+# ── Fetch Fedora 41 cloud image ───────────────────────────────────────────────
+
+if [[ ! -f "${VM_DISK}" ]]; then
+    echo ""
+    echo "  Pulling ${CONTAINERDISK} via podman…"
+    if [[ "${YES}" != true ]]; then
+        read -rp "  [Enter to pull] "
+    fi
+    podman pull "${CONTAINERDISK}"
+    cid=$(podman create "${CONTAINERDISK}")
+    podman export "${cid}" | tar -x -C "${WORK_DIR}/" disk/disk.img
+    podman rm "${cid}" >/dev/null
+    mv "${WORK_DIR}/disk/disk.img" "${VM_DISK}"
+    chmod 644 "${VM_DISK}"
+    qemu-img resize "${VM_DISK}" 20G
+    echo "  Disk: ${VM_DISK}"
+else
+    echo "  Reusing existing disk: ${VM_DISK}"
+fi
+
+# ── Cloud-init ISO ───────────────────────────────────────────────────────────
+
+mkdir -p "${WORK_DIR}/ci"
+cat > "${WORK_DIR}/ci/meta-data" << EOF
+instance-id: ${VM_NAME}
+local-hostname: ${VM_NAME}
+EOF
+
+cat > "${WORK_DIR}/ci/user-data" << EOF
+#cloud-config
+users:
+  - name: fedora
+    groups: wheel
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ${SSH_PUB}
+ssh_pwauth: false
+hostname: ${VM_NAME}
+runcmd:
+  - systemctl enable --now sshd
+EOF
+
+xorriso -as mkisofs -output "${CLOUD_INIT_ISO}" -volid cidata -joliet -rock \
+    "${WORK_DIR}/ci/user-data" "${WORK_DIR}/ci/meta-data" 2>/dev/null
+echo "  Cloud-init ISO: ${CLOUD_INIT_ISO}"
+
+# ── Define and start VM ───────────────────────────────────────────────────────
+
+virsh_cmd destroy  "${VM_NAME}" 2>/dev/null || true
+virsh_cmd undefine "${VM_NAME}" 2>/dev/null || true
+
+cat > "${WORK_DIR}/vm.xml" << EOF
+<domain type="kvm">
+  <name>${VM_NAME}</name>
+  <memory unit="MiB">2048</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch="x86_64" machine="q35">hvm</type>
+    <boot dev="hd"/>
+  </os>
+  <features><acpi/><apic/></features>
+  <cpu mode="host-passthrough"/>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type="file" device="disk">
+      <driver name="qemu" type="qcow2" io="threads" cache="writeback" discard="ignore"/>
+      <source file="${VM_DISK}"/>
+      <target dev="vda" bus="virtio"/>
+    </disk>
+    <disk type="file" device="cdrom">
+      <driver name="qemu" type="raw"/>
+      <source file="${CLOUD_INIT_ISO}"/>
+      <target dev="sda" bus="sata"/>
+      <readonly/>
+    </disk>
+    <interface type="user">
+      <model type="virtio"/>
+    </interface>
+    <console type="pty">
+      <target type="serial" port="0"/>
+    </console>
+    <memballoon model="virtio"/>
+    <rng model="virtio">
+      <backend model="random">/dev/urandom</backend>
+    </rng>
+    <watchdog model='itco' action='none'/>
+  </devices>
+</domain>
+EOF
+
+echo ""
+echo "  Defining and starting VM…"
+if [[ "${YES}" != true ]]; then
+    read -rp "  [Enter to run] "
+fi
+virsh_cmd define "${WORK_DIR}/vm.xml"
+virsh_cmd start  "${VM_NAME}"
+sleep 2
+virsh_cmd qemu-monitor-command "${VM_NAME}" \
+    --hmp "hostfwd_add tcp::${SSH_PORT}-:22" 2>/dev/null || true
+
+wait_ssh
+
+# ── Install packages in VM ────────────────────────────────────────────────────
+#
+# The sandbox proxy (10.200.0.1:3128) allows reaching Fedora mirrors with its
+# MITM CA. We configure dnf to use the proxy, trust the CA, then install the
+# packages needed for an interesting test system: postgresql-server (a real
+# service), podman (required by inspectah to pull the base image for baseline
+# subtraction), and a few extras to give inspectah more to find.
+
+echo ""
+echo "  Installing packages in VM (postgresql-server, podman, git, vim-enhanced)…"
+if [[ "${YES}" != true ]]; then
+    read -rp "  [Enter to run] "
+fi
+
+PROXY_CA=/etc/openshell-tls/ca-bundle.pem
+if [[ -f "${PROXY_CA}" ]]; then
+    vm_scp_to "${PROXY_CA}" /tmp/sandbox-ca.pem
+else
+    vm "touch /tmp/sandbox-ca.pem"
+fi
+
+vm sudo bash -s << 'PKGSETUP'
+set -eo pipefail
+
+echo "--- Trusting sandbox proxy CA ---"
+if [[ -s /tmp/sandbox-ca.pem ]]; then
+    cp /tmp/sandbox-ca.pem /etc/pki/ca-trust/source/anchors/sandbox-ca.pem
+    update-ca-trust
+fi
+
+echo "--- Configuring dnf proxy ---"
+echo "proxy=http://10.200.0.1:3128" >> /etc/dnf/dnf.conf
+
+echo "--- Installing packages ---"
+dnf install -y postgresql-server podman git vim-enhanced
+
+echo "--- Done ---"
+PKGSETUP
+
+# ── Make the system "interesting" for inspectah ───────────────────────────────
+#
+# We plant a variety of customisations that span inspectah's inspector
+# categories: packages (done above), config files, services, users, cron, and
+# a sysctl override. This exercises the breadth of the scan output and gives
+# the resulting Containerfile something meaningful in every section.
+
+echo ""
+echo "  Configuring VM to be an interesting package-mode system…"
+if [[ "${YES}" != true ]]; then
+    read -rp "  [Enter to run] "
+fi
+
+vm sudo bash -s << 'CONFIGURE'
+set -eo pipefail
+
+echo "--- /etc customisations ---"
+# Custom MOTD — captured by inspectah's config inspector as a modified /etc file
+cat > /etc/motd << 'MOTD'
+Welcome to the inspectah test VM.
+This is a package-mode Fedora system being evaluated for image-mode conversion.
+MOTD
+
+# Custom sysctl override — inspectah renders these into a kargs.d drop-in
+cat > /etc/sysctl.d/99-inspectah-test.conf << 'SYSCTL'
+# Test sysctl override for inspectah scan
+vm.swappiness = 10
+net.core.somaxconn = 1024
+SYSCTL
+sysctl --system >/dev/null 2>&1 || true
+
+# Custom logrotate config — exercises config inspector file walk
+cat > /etc/logrotate.d/inspectah-test << 'LOGROTATE'
+/var/log/inspectah-test.log {
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+}
+LOGROTATE
+
+echo "--- Non-system user ---"
+# UID 1001 — picked up by inspectah's users/groups inspector
+useradd --uid 1001 --comment "Deployment user" --create-home deployer 2>/dev/null || true
+# Add deployer to sudoers (exercises sudoers inspector)
+echo "deployer ALL=(ALL) NOPASSWD: /usr/bin/podman" > /etc/sudoers.d/deployer
+
+echo "--- Systemd service customisation ---"
+# Disable a default-enabled service — shows up in inspectah's services inspector
+systemctl disable --now kdump.service 2>/dev/null || true
+# Create a simple custom oneshot service so inspectah picks it up as a new unit
+cat > /etc/systemd/system/inspectah-test.service << 'SVC'
+[Unit]
+Description=Inspectah test one-shot service
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/echo "inspectah test service ran"
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+SVC
+systemctl daemon-reload
+systemctl enable inspectah-test.service 2>/dev/null || true
+
+echo "--- Cron job ---"
+# A system cron job — captured by inspectah's scheduled-tasks inspector
+cat > /etc/cron.d/inspectah-test << 'CRON'
+# Inspectah test cron job
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+0 3 * * * root /usr/bin/echo "nightly inspectah test" >> /var/log/inspectah-test.log 2>&1
+CRON
+
+echo "--- PostgreSQL setup ---"
+# Initialise and start PostgreSQL — a real running service with data
+postgresql-setup --initdb 2>/dev/null || true
+systemctl enable --now postgresql
+
+for i in $(seq 1 20); do
+    sleep 2
+    pg_isready -U postgres 2>/dev/null && break
+    echo "  waiting for postgresql... (${i}/20)"
+done
+pg_isready -U postgres
+
+sudo -u postgres psql << 'SQL'
+CREATE DATABASE appdb;
+\c appdb
+CREATE TABLE app_config (key TEXT PRIMARY KEY, value TEXT);
+INSERT INTO app_config VALUES ('env', 'production'), ('version', '1.2.3');
+SQL
+
+echo "--- Verification ---"
+systemctl is-enabled postgresql
+systemctl is-active  postgresql
+systemctl is-enabled inspectah-test.service
+cat /etc/motd
+cat /etc/sysctl.d/99-inspectah-test.conf
+ls /etc/cron.d/inspectah-test
+id deployer
+CONFIGURE
+
+echo "  VM configured."
+
+# ── Copy inspectah binary to VM ───────────────────────────────────────────────
+
+echo ""
+echo "  Copying inspectah binary to VM…"
+if [[ "${YES}" != true ]]; then
+    read -rp "  [Enter to run] "
+fi
+vm_scp_to "${INSPECTAH_BIN}" /tmp/inspectah
+vm "sudo install -m 0755 /tmp/inspectah /usr/local/bin/inspectah"
+echo "  inspectah version: $(vm inspectah version 2>/dev/null || vm inspectah --version 2>/dev/null)"
+
+# ── Configure podman for baseline pull ───────────────────────────────────────
+#
+# inspectah needs podman to pull the target bootc base image for baseline
+# subtraction. In this sandbox, podman must use the proxy and trust the MITM CA.
+
+echo ""
+echo "  Configuring podman proxy settings in VM…"
+vm sudo bash -s << 'PODMANCFG'
+set -eo pipefail
+# System-wide proxy for containers
+mkdir -p /etc/systemd/system/podman.service.d
+cat > /etc/systemd/system/podman.service.d/proxy.conf << 'DROPIN'
+[Service]
+Environment="HTTP_PROXY=http://10.200.0.1:3128"
+Environment="HTTPS_PROXY=http://10.200.0.1:3128"
+Environment="NO_PROXY=localhost,127.0.0.1"
+DROPIN
+systemctl daemon-reload 2>/dev/null || true
+
+# Also set proxy in environment for direct invocations (inspectah runs podman
+# as a subprocess, so the environment variables propagate)
+cat >> /etc/environment << 'ENVFILE'
+HTTP_PROXY=http://10.200.0.1:3128
+HTTPS_PROXY=http://10.200.0.1:3128
+NO_PROXY=localhost,127.0.0.1
+ENVFILE
+PODMANCFG
+
+# ── Run inspectah scan ────────────────────────────────────────────────────────
+
+echo ""
+echo "  Running inspectah scan…"
+echo "  (inspectah will pull the Fedora 41 bootc base image for baseline subtraction;"
+echo "   this may take a few minutes on first run)"
+echo ""
+if [[ "${YES}" != true ]]; then
+    read -rp "  [Enter to run] "
+fi
+
+# Build the scan command. Append --base-image if the caller specified one.
+SCAN_CMD="sudo --preserve-env=HTTP_PROXY,HTTPS_PROXY,NO_PROXY \
+    inspectah scan --progress flat -o /tmp/inspectah-scan.tar.gz"
+if [[ -n "${BASE_IMAGE_ARG}" ]]; then
+    SCAN_CMD="${SCAN_CMD} --base-image ${BASE_IMAGE_ARG}"
+fi
+
+vm bash -c "
+    export HTTP_PROXY=http://10.200.0.1:3128
+    export HTTPS_PROXY=http://10.200.0.1:3128
+    export NO_PROXY=localhost,127.0.0.1
+    ${SCAN_CMD}
+"
+
+# ── Retrieve the scan tarball ─────────────────────────────────────────────────
+
+echo ""
+echo "  Retrieving scan tarball from VM…"
+if [[ "${YES}" != true ]]; then
+    read -rp "  [Enter to run] "
+fi
+
+LOCAL_TARBALL="${OUTPUT_DIR}/inspectah-scan-${VM_NAME}.tar.gz"
+vm_scp_from /tmp/inspectah-scan.tar.gz "${LOCAL_TARBALL}"
+echo "  Tarball saved to: ${LOCAL_TARBALL}"
+echo "  Size: $(du -sh "${LOCAL_TARBALL}" | cut -f1)"
+
+# ── Show what inspectah produced ─────────────────────────────────────────────
+
+echo ""
+echo "  Contents of scan tarball:"
+tar -tzf "${LOCAL_TARBALL}" | sort | sed 's/^/    /'
+
+echo ""
+echo "  Containerfile:"
+echo "  ──────────────────────────────────────────────────────────"
+tar -xzf "${LOCAL_TARBALL}" --to-stdout "*/Containerfile" 2>/dev/null \
+    | sed 's/^/  /' \
+    || echo "  (could not extract Containerfile — check tarball contents above)"
+echo "  ──────────────────────────────────────────────────────────"
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+
+echo ""
+echo "Done."
+echo ""
+echo "The scan tarball is at:"
+echo "  ${LOCAL_TARBALL}"
+echo ""
+echo "Next steps:"
+echo ""
+echo "  # Review the audit report"
+echo "  tar -xzf ${LOCAL_TARBALL} -C /tmp/inspectah-out/"
+echo "  cat /tmp/inspectah-out/*/audit-report.md | less"
+echo ""
+echo "  # Review secrets that were excluded from the build"
+echo "  cat /tmp/inspectah-out/*/secrets-review.md"
+echo ""
+echo "  # Edit the Containerfile as needed, then build the image"
+echo "  inspectah build ${LOCAL_TARBALL} --tag registry.example.com/myorg/myhost:v1"
+echo ""
+echo "  # Or use --dry-run to preview the podman build command"
+echo "  inspectah build ${LOCAL_TARBALL} --tag myhost:v1 --dry-run"
