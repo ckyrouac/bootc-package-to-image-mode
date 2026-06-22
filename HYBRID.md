@@ -348,59 +348,113 @@ recommended as a safety net for production systems.
 ### What bootc does with `/etc` at install time
 
 At install time (`bootc install to-existing-root`), the new deployment's `/etc` is
-populated **directly from the image** — the running machine's `/etc` is not merged in.
-This is not a bug; it is the correct behaviour for a fresh deployment. The 3-way merge
-that bootc is known for only applies during **upgrades** (`bootc upgrade`), where it
-reconciles local modifications against the diff between the old and new image.
+populated **directly from the image**. The 3-way merge that bootc is known for only fires
+during **upgrades** (`bootc upgrade`). At upgrade time the three inputs are:
 
-The practical consequence for migration: after rebooting into the new bootc system, the
-old machine's `/etc` customisations (NIC profiles, sshd config, custom CA certs, etc.)
-are accessible at `/sysroot/etc` but are **not** in the active `/etc`. The new system
-boots with the Containerfile's `/etc`, which inspectah populated with `COPY` instructions
-from the scanned host.
+- **A (pristine)** — the previous image's `/usr/etc` (what the old image shipped as its
+  defaults, stored by ostree inside the commit)
+- **B (current live)** — the running deployment's `/etc`, which may have been locally
+  modified by an admin
+- **C (new image)** — the new image's `/etc`
+
+The algorithm computes A→B to find what the admin changed, then applies those changes on
+top of C. At install time there is no previous deployment, so `merge_deployment` is `None`
+and the merge is skipped entirely. The image's `/etc` wins unconditionally.
+
+### Could the 3-way merge run during `bootc install` instead?
+
+Yes — this is architecturally feasible and the inputs are all available in the right place
+at the right time. The mapping would be:
+
+- **A (pristine baseline)** → the container image's own `/usr/etc` (what the packages
+  install by default, readable from the newly-written deployment at
+  `${DEPLOY_PATH}/usr/etc/` before reboot)
+- **B (current live)** → the running machine's `/etc`, accessible at `/target/etc` during
+  `install to-existing-root`
+- **C (new image)** → the new deployment's `/etc/` as written by ostree into
+  `${DEPLOY_PATH}/etc/`
+
+bootc already performs post-deploy writes to the deployment's `etc/` before reboot — it
+writes `etc/fstab` (install.rs:1228) and injects SSH authorized keys (install.rs:1236).
+The deployment directory is fully mutable at that point. Inserting a 3-way merge call
+there is a natural extension of existing code.
+
+The `bootc-etc-merge` crate (`crates/etc-merge/src/lib.rs`) accepts arbitrary directory
+handles as its inputs — it has no hardcoded assumption about where A, B, and C come from.
+Wiring in the running machine's `/etc` as B and the image's `/usr/etc` as A is a matter
+of opening the right file descriptors and calling the existing merge pipeline.
+
+**One important nuance:** the running machine's `/etc` will differ from the new image's
+`/usr/etc` in many ways because they come from completely different OS installs, not from a
+previous version of the same image. The diff A→B will therefore be large — essentially the
+entirety of the machine's `/etc` customisations will look like "local modifications." That
+is the correct behaviour for a migration: you want everything the admin changed to survive.
+The risk is that truly machine-specific files (SSH host keys, machine-id, hostname) would
+also be pulled in, just as they would be with a naive `cp`. The operator would still need
+to scrub those, but the merge provides a principled framework for doing so compared to
+copying `/etc` wholesale.
+
+**This does not exist today.** There is no `--merge-etc` flag on `bootc install`.
+The bootc docs explicitly say: *"Any data from `/etc` that you want to use in the new
+system must be manually copied from `/sysroot/etc` to `/etc` after rebooting."*
+This would be a meaningful upstream contribution.
+
+### What `bootc install from-existing-root` does with `/etc`
+
+`from-existing-root` takes a different path: it snapshots the entire running filesystem
+including `/etc` verbatim into the OCI image. The running `/etc` — admin modifications and
+all — becomes the image's `/etc`. There is no merge, no separation of defaults vs.
+modifications.
+
+This has an interesting property for future upgrades: because the image's `/usr/etc`
+(ostree's pristine baseline) and the initial live `/etc` are identical (both came from the
+same snapshot), the 3-way merge on the *first upgrade* sees zero A→B diff. It treats all
+of the machine's `/etc` as "unmodified relative to the image defaults" and applies the new
+image's changes cleanly. This is correct behaviour — it is the right starting point for a
+migration snapshot.
+
+The downside is that the resulting image is inherently machine-specific. SSH host keys,
+machine-id, and hostname are all baked in. Using it as a fleet base image would deploy
+those host-specific identities to every machine.
 
 ### What inspectah does (and does not) handle
 
-inspectah's config inspector walks `/etc` and generates `COPY` instructions for every file
-that differs from the base image default. This means the Containerfile's `/etc` **already
-contains the operator's customisations at build time** — so for the inspectah hybrid
-workflow, the `/etc` problem is largely solved at the image build stage, not at install
-time.
+inspectah takes the middle path: its config inspector walks `/etc`, diffs each file against
+the base image default, and generates `COPY` instructions only for files that differ. The
+Containerfile's `/etc` already contains the operator's customisations at build time. For
+the hybrid workflow, the `/etc` problem is largely handled at the image build stage.
 
-However, there are important exceptions:
+The gaps:
 
-- **Host-specific files that must not be in a fleet image:** SSH host keys
-  (`/etc/ssh/ssh_host_*`), machine-id (`/etc/machine-id`), hostname, DHCP leases. These
-  should be removed from the inspectah `COPY` tree before building. inspectah flags many
-  but not all of them.
-- **Secrets that inspectah redacted:** API keys, database passwords, LDAP bind credentials
-  embedded in config files. These appear in `secrets-review.md` and must be re-injected
-  post-install by some other mechanism (Ansible, cloud-init, a secrets manager).
-- **Files inspectah missed:** Anything not detected as differing from the base image default
-  (e.g., a file that was modified by an RPM `%post` script after install, so its content
-  differs from what inspectah expects the base image to contain).
+- **Host-specific files** — SSH host keys, machine-id, hostname, DHCP leases. These should
+  be removed from the inspectah `COPY` tree before building. inspectah flags many but not
+  all.
+- **Redacted secrets** — API keys, database passwords, LDAP bind credentials. These appear
+  in `secrets-review.md` and must be re-injected by another mechanism.
+- **Files inspectah missed** — anything whose content inspectah did not correctly identify
+  as differing from the base image default.
 
 ### Pre-reboot `/etc` injection for anything the image cannot carry
 
-For secrets and host-specific files that cannot be baked into the image, the same
-deployment-directory injection technique used for the `var.mount` unit in Strategy D also
-works for `/etc`:
+For host-specific files and secrets, the deployment-directory injection pattern works: the
+deployment's `etc/` is fully writable after `bootc install to-existing-root` completes but
+before the system reboots.
 
 ```bash
 DEPLOY_ETC=$(ostree admin --sysroot=/target --print-current-dir)/etc
 
-# Inject the machine's NetworkManager profiles (host-specific, not in image)
+# NetworkManager profiles — host-specific, cannot be in a fleet image
 cp -a /etc/NetworkManager/system-connections/ \
       "${DEPLOY_ETC}/NetworkManager/system-connections/"
 
-# SSH host keys (host-specific identity)
+# SSH host keys — machine identity
 cp /etc/ssh/ssh_host_*_key     "${DEPLOY_ETC}/ssh/"
 cp /etc/ssh/ssh_host_*_key.pub "${DEPLOY_ETC}/ssh/"
 ```
 
-This runs pre-reboot in the running package-mode system, so the files are in place when
-the new deployment first boots. bootc's `--root-ssh-authorized-keys` flag is the official
-supported version of this pattern for SSH authorized keys specifically.
+bootc's `--root-ssh-authorized-keys` flag is the official supported version of this
+pattern for SSH authorized keys. A future `--merge-etc` flag on `bootc install` would
+be the principled generalisation of this to the full `/etc`.
 
 ---
 
@@ -489,11 +543,13 @@ These are the decisions that need to be made before this workflow can be impleme
    Strategy B was rejected precisely because atomic failure handling is not achievable with
    a first-boot rsync.
 
-4. **What is the right scope for "bake into the image" vs "inject pre-reboot"?** The
-   Containerfile is the right place for software and non-secret config; the deployment
-   directory injection is the right place for host-specific and secret material. The
-   boundary is clear in principle but inspectah's redaction is pattern-based and will miss
-   some secrets.
+4. **Should `bootc install` grow a `--merge-etc` flag?** The 3-way merge infrastructure
+   already exists in the `bootc-etc-merge` crate and the deployment directory is writable
+   after `deploy_tree_with_options` returns (install.rs:1228 already writes `etc/fstab`
+   there). Wiring in the running machine's `/etc` as the "current live" input and the
+   image's `/usr/etc` as the "pristine" input would give a principled, automated `/etc`
+   migration path — better than either wholesale copying or relying solely on inspectah's
+   `COPY` instructions. This would be a meaningful upstream bootc contribution.
 
 5. ~~**Can `bootc install to-existing-root` be extended to run a pre-reboot migration hook?**~~
    This was motivated by Strategy B (pre-reboot rsync). Since B is rejected, this is moot
