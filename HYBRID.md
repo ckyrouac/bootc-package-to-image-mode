@@ -193,85 +193,126 @@ temporary second copy.
 
 ---
 
-### Strategy C: Filesystem-level snapshot / reflink copy
+### Strategy C: Filesystem-level reflink copy (btrfs / XFS only)
 
 **Idea:** On filesystems that support it (btrfs, XFS with reflinks enabled), use `cp
---reflink=always` instead of `rsync`. A reflink copy is instantaneous and uses no extra
-disk space until the data diverges — it is effectively a copy-on-write snapshot of the
-data.
+--reflink=always` or a btrfs subvolume snapshot to move data from `/sysroot/var/...` into
+the new deployment's `/var/...`. A reflink copy is instantaneous and uses no extra disk
+space until the data diverges — it is a copy-on-write snapshot, not a byte-for-byte copy,
+so it avoids the failure-mode and space problems of Strategy B.
+
+This must happen before the first reboot, while the old root is still live and the new
+deployment directory has been written by `bootc install to-existing-root` but the system
+has not yet booted into it.
 
 ```bash
-# In the first-boot migration service:
-cp -a --reflink=always /sysroot/var/lib/pgsql/ /var/lib/pgsql/
+# After `bootc install to-existing-root` completes, before rebooting:
+
+# Find the new deployment's var directory
+NEW_VAR=$(ostree admin --sysroot=/target --print-current-dir | sed 's|deploy/[^/]*$|var|')
+
+# Reflink-copy the data (instantaneous on btrfs/XFS, no extra space)
+cp -a --reflink=always /var/lib/pgsql/  "${NEW_VAR}/lib/pgsql/"
+cp -a --reflink=always /var/lib/redis/  "${NEW_VAR}/lib/redis/"
+
+# On btrfs, alternatively use a subvolume snapshot:
+# btrfs subvolume snapshot /var/lib/pgsql "${NEW_VAR}/lib/pgsql"
 ```
 
-On btrfs, this can also be implemented as a subvolume snapshot:
-
-```bash
-btrfs subvolume snapshot /sysroot/var/lib/pgsql /var/lib/pgsql
-```
+Because this runs before reboot (in the still-running package-mode system), there is no
+ambiguity about which `/var` is which and no risk of a partially migrated system trying to
+serve traffic.
 
 **Pros:**
-- Instantaneous — first boot is not slow even for large databases
+- Instantaneous — no first-boot delay even for multi-GB databases
 - No extra disk space consumed at migration time (copy-on-write)
-- After migration, the new system is self-contained
+- Runs pre-reboot in a known-good environment, not mid-boot in an uncertain state
+- After reboot, the new system is fully self-contained
 
 **Cons:**
-- Only works on btrfs or XFS with reflinks; ext4 is not supported
-- Requires the source and destination to be on the same filesystem (same btrfs pool or XFS
-  volume)
-- `bootc install to-existing-root` typically puts `/var` on the same physical disk as the
-  old root, so this is often satisfied — but not guaranteed on complex storage layouts
+- Only works on btrfs or XFS with reflinks; ext4 is not supported — use as an optional
+  fast path, not the default
+- Source and destination must be on the same filesystem (same btrfs pool or XFS volume)
 
-**Best for:** btrfs-rooted systems (Fedora default) where the reflink constraint is met.
+**Best for:** btrfs-rooted systems (Fedora default) as an optional accelerated path.
+Fall back to a post-reboot manual `rsync` from `/sysroot/var/...` for ext4 systems.
 
 ---
 
-### Strategy D: `/var` re-use via ostree `--sysroot` layout
+### Strategy D: Explicit `/var` wiring via `systemd.mount-extra` kernel argument
 
-**Idea:** Instead of migrating data, configure the new bootc deployment to use the existing
-`/var` directly, rather than creating a new empty `/var`. This is closer to how
-`from-existing-root` handles it — the old `/var` stays at the physical root and the bootc
-system's `/var` is bind-mounted from there.
+**Important correction from the original version of this document:** The earlier description
+of Strategy D claimed that the old package-mode `/var` was automatically used by the new
+bootc deployment. **This is wrong.** After `bootc install to-existing-root`:
 
-In the ostree model, `/var` is explicitly not part of the immutable image content. It lives
-at `$sysroot/var` and is bind-mounted to `/var` in the booted deployment. If the sysroot is
-the same physical root as the old package-mode system, the old `/var` is already there and
-ostree will mount it automatically.
+- The old `/var` remains at the physical root, accessible post-reboot at `/sysroot/var`
+- The new bootc system's `/var` is bind-mounted from
+  `/sysroot/ostree/deploy/default/var/` — a **new, initially-empty directory** — not from
+  `/sysroot/var`
+- The old data at `/sysroot/var` is stranded and inaccessible to applications unless
+  something explicitly wires it in
 
-`bootc install to-existing-root` already preserves the old `/var` on the physical disk.
-The question is whether the new bootc deployment's `/var` is the same directory or a new
-empty one.
+The cleanest explicit mechanism is the `systemd.mount-extra` kernel argument, which bootc
+passes through to the deployed system's kernel command line:
 
-Looking at bootc's install code: after `to-existing-root`, the ostree sysroot is at `/`
-(the physical root), and ostree bind-mounts `$sysroot/var` → `/var`. Since the old
-`/var` is at `$sysroot/var` (i.e., `/var` on the physical disk, untouched by the
-install), **the old `/var` data should already be accessible at `/var` in the new system
-after reboot** — provided the bootc image's services expect data at the same paths.
+```bash
+bootc install to-existing-root \
+    --karg "systemd.mount-extra=UUID=<uuid-of-var-partition>:/var:xfs:defaults"
+```
 
-This is actually the default behaviour of `to-existing-root`. The problem is that operators
-do not always realise this, and the inspectah-generated Containerfile (which `dnf install`s
-packages fresh) will result in RPM `%post` scriptlets initialising empty data directories
-that shadow or conflict with the existing data.
+This works when `/var` is a **separate partition** (its own UUID) or a btrfs subvolume
+(using `subvol=` in the mount options). systemd then mounts that partition at `/var`
+instead of using the ostree stateroot's empty `var/` directory, giving the new system
+direct access to all the original application data.
 
-**Practical implication:** The Containerfile must be careful not to run service-initialisation
-commands (e.g., `postgresql-setup --initdb`) that would overwrite existing data in `/var`.
-These init steps should be guarded with `ConditionPathExists=!/var/lib/pgsql/PG_VERSION`
-in the service unit, which RPM packages often already do correctly.
+If `/var` is not a separate partition but is on the same filesystem as `/` (common on
+simple single-disk installs), an alternative is to inject a `var.mount` unit directly into
+the deployment directory before rebooting:
+
+```bash
+DEPLOY_ETC=$(ostree admin --sysroot=/target --print-current-dir)/etc
+mkdir -p "${DEPLOY_ETC}/systemd/system"
+
+cat > "${DEPLOY_ETC}/systemd/system/var.mount" << 'EOF'
+[Unit]
+Description=Bind-mount old /var into new bootc deployment
+Before=local-fs.target
+
+[Mount]
+What=/sysroot/var
+Where=/var
+Type=none
+Options=bind
+
+[Install]
+WantedBy=local-fs.target
+EOF
+
+systemctl --root="${DEPLOY_ETC}/.." enable var.mount
+```
+
+Note that the bind-mount form (pointing at `/sysroot/var`) still creates a dependency on
+the old root not being cleaned up — but it is explicit, auditable, and can be replaced
+once the data has been physically migrated or the image is rebuilt to include the mount
+permanently.
+
+**`/etc` is a separate problem from `/var` and is not solved here** — see the `/etc`
+section below.
 
 **Pros:**
-- No copying at all — the simplest possible approach
-- No first-boot delay
-- No extra disk space required
+- Explicit and auditable — the operator knows exactly what is happening
+- No data copying at all when `/var` is a separate partition
+- The deployment directory is fully writable before first boot, making pre-reboot injection
+  straightforward
+- Well-documented in the bootc install docs
 
 **Cons:**
-- Relies on understanding that `to-existing-root` preserves `/var` — easy to get wrong
-- RPM `%post` init scripts in the Containerfile may corrupt existing data if not guarded
-- The image is not usable on a fresh machine without separate data provisioning
-- Does not handle data that was in `/home`, `/opt`, or other non-`/var` locations
+- Requires `/var` to be a separate partition (or btrfs subvolume) for the cleanest form
+- The bind-mount form still ties the new system to `/sysroot/var` being present
+- Does not help with `/etc` (see below) or data outside `/var`
 
-**Best for:** Operators who understand the ostree storage model and want zero migration
-overhead, accepting that the image is host-tied.
+**Best for:** Systems where `/var` is already a separate partition or btrfs subvolume,
+which is the recommended layout for any production bootc migration target.
 
 ---
 
@@ -300,6 +341,94 @@ recommended as a safety net for production systems.
 
 ---
 
+## The `/etc` Problem
+
+`/var` and `/etc` require different treatment and are often conflated.
+
+### What bootc does with `/etc` at install time
+
+At install time (`bootc install to-existing-root`), the new deployment's `/etc` is
+populated **directly from the image** — the running machine's `/etc` is not merged in.
+This is not a bug; it is the correct behaviour for a fresh deployment. The 3-way merge
+that bootc is known for only applies during **upgrades** (`bootc upgrade`), where it
+reconciles local modifications against the diff between the old and new image.
+
+The practical consequence for migration: after rebooting into the new bootc system, the
+old machine's `/etc` customisations (NIC profiles, sshd config, custom CA certs, etc.)
+are accessible at `/sysroot/etc` but are **not** in the active `/etc`. The new system
+boots with the Containerfile's `/etc`, which inspectah populated with `COPY` instructions
+from the scanned host.
+
+### What inspectah does (and does not) handle
+
+inspectah's config inspector walks `/etc` and generates `COPY` instructions for every file
+that differs from the base image default. This means the Containerfile's `/etc` **already
+contains the operator's customisations at build time** — so for the inspectah hybrid
+workflow, the `/etc` problem is largely solved at the image build stage, not at install
+time.
+
+However, there are important exceptions:
+
+- **Host-specific files that must not be in a fleet image:** SSH host keys
+  (`/etc/ssh/ssh_host_*`), machine-id (`/etc/machine-id`), hostname, DHCP leases. These
+  should be removed from the inspectah `COPY` tree before building. inspectah flags many
+  but not all of them.
+- **Secrets that inspectah redacted:** API keys, database passwords, LDAP bind credentials
+  embedded in config files. These appear in `secrets-review.md` and must be re-injected
+  post-install by some other mechanism (Ansible, cloud-init, a secrets manager).
+- **Files inspectah missed:** Anything not detected as differing from the base image default
+  (e.g., a file that was modified by an RPM `%post` script after install, so its content
+  differs from what inspectah expects the base image to contain).
+
+### Pre-reboot `/etc` injection for anything the image cannot carry
+
+For secrets and host-specific files that cannot be baked into the image, the same
+deployment-directory injection technique used for the `var.mount` unit in Strategy D also
+works for `/etc`:
+
+```bash
+DEPLOY_ETC=$(ostree admin --sysroot=/target --print-current-dir)/etc
+
+# Inject the machine's NetworkManager profiles (host-specific, not in image)
+cp -a /etc/NetworkManager/system-connections/ \
+      "${DEPLOY_ETC}/NetworkManager/system-connections/"
+
+# SSH host keys (host-specific identity)
+cp /etc/ssh/ssh_host_*_key     "${DEPLOY_ETC}/ssh/"
+cp /etc/ssh/ssh_host_*_key.pub "${DEPLOY_ETC}/ssh/"
+```
+
+This runs pre-reboot in the running package-mode system, so the files are in place when
+the new deployment first boots. bootc's `--root-ssh-authorized-keys` flag is the official
+supported version of this pattern for SSH authorized keys specifically.
+
+---
+
+## A Note on composefs
+
+composefs is an experimental bootc storage backend (alternative to the default ostree
+backend) based on EROFS + content-addressed objects with fs-verity integrity checking. It
+enables a sealed, verifiable root filesystem whose hash can be embedded in a UKI and
+covered by Secure Boot.
+
+It does **not** change the `/var` or `/etc` semantics in any way relevant to migration:
+
+- Both the ostree backend and the composefs backend bind-mount `/var` from the stateroot's
+  deployment `var/` directory — not from the physical root's `/var`. The old package-mode
+  `/var` is stranded at `/sysroot/var` regardless of which backend is used.
+- Both backends populate the deployment's `/etc` from the image at install time. The 3-way
+  merge on upgrade works identically in both.
+- composefs does add `etc.transient` and `root.transient` options, which make `/etc`
+  discarded on each reboot. This is the opposite of what migration needs.
+
+The value of composefs for migration is indirect: a composefs-backed image is more
+efficiently stored (content-addressed deduplication) and can be integrity-verified. If
+the organisation is deploying a fleet of machines from a single inspectah-generated base
+image, composefs deduplication reduces registry storage and network transfer costs. But it
+does not simplify the state migration problem.
+
+---
+
 ## What inspectah Would Need to Generate
 
 For the hybrid workflow to be practical, inspectah would need a migration mode that generates
@@ -310,15 +439,16 @@ additional artifacts alongside the Containerfile:
    inspector (what services are enabled and what data dirs they use) and the storage
    inspector (what mounts exist).
 
-2. **Migration service unit(s)** — for Strategy A or B (both rejected): generated `.mount`
-   or `.service` files were considered but ruled out (see above). The viable path is
-   Strategy C or D.
+2. **Migration script** — a shell script to run after `bootc install to-existing-root`
+   completes but before rebooting. For btrfs/XFS systems it uses `--reflink=always` (Strategy C);
+   for others it documents what must be manually handled post-reboot from `/sysroot/var`.
 
-3. **Containerfile guards** — `RUN` instructions in the Containerfile that skip
-   initialisation steps if the existing data directory already exists (Strategy D).
+3. **Pre-reboot injection script** — for secrets and host-specific `/etc` files that cannot
+   be in the image, a script that copies them into the deployment directory before reboot
+   (the deployment-directory injection pattern from the `/etc` section above).
 
 4. **Migration report** — a section of the audit report that lists each piece of mutable
-   state, which strategy is recommended for it, and what the operator must do manually.
+   state, which strategy applies, and what the operator must verify manually.
 
 ---
 
@@ -326,15 +456,17 @@ additional artifacts alongside the Containerfile:
 
 | Data Category | Recommended Strategy | Notes |
 |---|---|---|
-| PostgreSQL / MySQL data in `/var/lib/` | D (re-use) or C (reflink) | Re-use works if `%post` scripts are guarded; reflink if on btrfs/XFS |
-| User home dirs in `/home` | D (re-use, via `/var/home` symlink) | bootc converts `/home` → `var/home`; old `/var/home` is used |
-| `/opt` third-party software | Image (bake into Containerfile) | Non-RPM stubs in Containerfile need manual staging; ~~A~~ bind-mount rejected |
-| `/etc` config | Image (Containerfile `COPY`) | inspectah already handles this |
+| PostgreSQL / MySQL data in `/var/lib/` | C (reflink, btrfs/XFS) or D (`systemd.mount-extra` with separate `/var` partition) | Cleanest when `/var` is a separate partition; reflink otherwise |
+| User home dirs in `/home` | D (`systemd.mount-extra`) or reflink copy | bootc converts `/home` → `var/home`; old `/var/home` needs explicit wiring |
+| `/opt` third-party software | Image (bake into Containerfile) | Non-RPM stubs in Containerfile need manual staging |
+| `/etc` config | Image (Containerfile `COPY` via inspectah) | inspectah handles this; scrub host-specific files before building |
+| Host-specific `/etc` (NIC profiles, SSH host keys) | Pre-reboot deployment-dir injection | Cannot be in a fleet image; inject explicitly before reboot |
+| Secrets in `/etc` (passwords, API keys) | Pre-reboot injection or external secrets manager | inspectah redacts these; must be re-injected out-of-band |
 | Log files in `/var/log` | Don't migrate | Logs are ephemeral; start fresh |
-| Kerberos keytabs | Manual re-enroll | Host-specific; cannot be baked into image; ~~A~~ bind-mount rejected |
-| TLS certificates in `/etc/pki` | Image (if non-secret) or manual | inspectah redacts; operator must re-inject secrets |
+| Kerberos keytabs | Manual re-enroll | Host-specific; must be re-issued for the new system identity |
+| TLS certificates in `/etc/pki` | Image (if non-secret) or pre-reboot injection | inspectah redacts private keys |
 | `/var/lib/containers` (podman storage) | Don't migrate | Quadlets in the new image will pull fresh |
-| `/var/spool/cron` (per-user crontabs) | inspectah captures system cron; user crontabs need manual migration | |
+| Per-user crontabs in `/var/spool/cron` | Manual | inspectah captures system cron; user crontabs need manual migration |
 | RHEL subscription certs | inspectah `--preserve subscription` | Already handled |
 
 ---
@@ -343,32 +475,32 @@ additional artifacts alongside the Containerfile:
 
 These are the decisions that need to be made before this workflow can be implemented:
 
-1. **Who generates the migration service units — inspectah or a separate tool?**
+1. **Who generates the migration script — inspectah or a separate tool?**
    inspectah already has the service and storage inspector data to know what needs migrating.
-   A `--migration` flag on `inspectah scan` is the most natural integration point.
+   A `--migration` flag on `inspectah scan` is the most natural integration point, producing
+   a `migrate.sh` script alongside the Containerfile.
 
-2. **Should `bootc install to-existing-root` grow a `--preserve-var` or `--migrate-data`
-   flag?** The current behaviour (leaving `/var` in place on the physical root and having
-   ostree bind-mount it) is already close to Strategy D. Making this behaviour explicit and
-   documented would help operators rely on it intentionally rather than accidentally.
+2. **Should `bootc install to-existing-root` grow first-class support for `/var` wiring?**
+   The `--karg systemd.mount-extra=...` approach works but is manual and error-prone. A
+   `--preserve-var-partition UUID=<uuid>` flag that wires in the old `/var` partition
+   automatically would be much more operator-friendly.
 
 3. ~~**How should the first-boot migration service (Strategy B) handle failures?**~~ Moot —
    Strategy B was rejected precisely because atomic failure handling is not achievable with
    a first-boot rsync.
 
-4. **What is the right scope for "bake into the image" vs "migrate at runtime"?** The
-   Containerfile is the right place for software and config; `/var` data is the right place
-   for runtime state. The line is clear in principle but blurry in practice (e.g., a TLS
-   cert manually dropped into `/etc/pki` by an operator is config, but it is also a secret
-   that cannot be in a shared image).
+4. **What is the right scope for "bake into the image" vs "inject pre-reboot"?** The
+   Containerfile is the right place for software and non-secret config; the deployment
+   directory injection is the right place for host-specific and secret material. The
+   boundary is clear in principle but inspectah's redaction is pattern-based and will miss
+   some secrets.
 
 5. ~~**Can `bootc install to-existing-root` be extended to run a pre-reboot migration hook?**~~
-   This was motivated by Strategy B (pre-reboot rsync). Since B is rejected, the hook is
-   not needed — Strategy D requires no hook, and Strategy C runs instantaneously via reflink
-   and does not need a careful failure window.
+   This was motivated by Strategy B (pre-reboot rsync). Since B is rejected, this is moot
+   for data migration. The deployment-directory injection pattern covers `/etc` pre-reboot
+   injection without needing a hook.
 
 6. **How does the hybrid approach interact with the fleet use case?** If inspectah generates
-   a single base image for many machines (its primary value), the migration service units
-   must be machine-specific and not baked into the image itself. They should be injected
-   into the ostree deployment directory before first boot, not into the image layers. This
-   is similar to how `--root-ssh-authorized-keys` works today.
+   a single base image for many machines (its primary value), the migration script and
+   pre-reboot injection scripts must be machine-specific and run on each host individually.
+   The image itself stays generic; only the migration artifacts are host-specific.
