@@ -1,8 +1,10 @@
 # bootc-package-to-image-mode
 
-This repo is an exploration into the techincal feasibility of converting a package mode system to an image mode (bootc) system.
+This repo gathers data — heavily AI assisted — on the technical feasibility of converting a package mode system to an image mode (bootc) system.
 
 The goal is to understand whether automated package-to-image migration is realistic, what the hard constraints are, and what a migration workflow might look like.
+
+See [SUMMARY.md](SUMMARY.md) for a high-level overview suitable for a presentation.
 
 See [FROM-EXISTING-ROOT.md](FROM-EXISTING-ROOT.md) for details on converting a live running system with a single command.
 
